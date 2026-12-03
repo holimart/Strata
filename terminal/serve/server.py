@@ -8219,6 +8219,12 @@ def make_handler(svc: Service):
                     self._json(code, body)
                 elif path == "/completion":
                     self._hy4_flash_completion(req)
+                elif path == "/v1/completions":
+                    self._raw_completion(req)
+                elif path == "/tokenize":
+                    self._tokenize(req)
+                elif path == "/detokenize":
+                    self._detokenize(req)
                 elif path == "/v1/chat/completions":
                     self._openai(req)
                 elif path == "/v1/messages":
@@ -8590,6 +8596,64 @@ def make_handler(svc: Service):
                              "tokens_predicted": len(tokens), "tokens_evaluated": len(ids),
                              "truncated": False, "stop_type": "limit" if last["finish"] == "length" else "eos",
                              "timings": timings})
+
+        def _raw_completion(self, req):
+            """mobillms probe lab (scripts/patches/strata-raw-completions.patch): vLLM-style raw-text /v1/completions.
+            The prompt is tokenized as written (control tokens parsed), no chat template.  One request at a time
+            (the engine's turn): meant for a server without --parallel."""
+            text = req.get("prompt")
+            if not isinstance(text, str) or not text:
+                raise ValueError("send a non-empty text prompt")
+            max_new = int(req.get("max_tokens") or 16)
+            stops = req.get("stop") or []
+            stops = [stops] if isinstance(stops, str) else [x for x in stops if isinstance(x, str) and x]
+            sampling = {k: req[k] for k in ("temperature", "top_p", "top_k", "min_p", "seed") if req.get(k) is not None}
+            ids = svc.tok.encode(text, parse_special=True)
+            svc.load()
+            cancel = threading.Event()
+            self._watch_client(cancel)
+            out, finish = "", "length"
+            with svc._turn(cancel):
+                svc.ensure_loaded()
+                engine = svc.engine
+                if len(ids) + max_new > engine.max_context:
+                    raise ValueError("prompt + max_tokens exceed the context")
+                svc.last_request_at = time.time()
+                toks: list = []
+                gen = engine.generate(ids, max_new, sampling, cancel)
+                try:
+                    for t in gen:
+                        if t is None:
+                            continue
+                        if t in svc.stop_ids:
+                            finish = "stop"
+                            break
+                        toks.append(t)
+                        out = svc.tok.decode(toks)
+                        hit = min((out.find(x) for x in stops if x in out), default=-1)
+                        if hit >= 0:
+                            out, finish = out[:hit], "stop"
+                            break
+                finally:
+                    gen.close()
+                svc.last_request_at = time.time()
+            self._json(200, {"id": "cmpl-raw", "object": "text_completion", "model": svc.model,
+                             "choices": [{"index": 0, "text": out, "finish_reason": finish}],
+                             "usage": {"prompt_tokens": len(ids), "completion_tokens": len(toks),
+                                       "total_tokens": len(ids) + len(toks)}})
+
+        def _tokenize(self, req):
+            """vLLM-style /tokenize: {"prompt"} or {"messages", "tools", "add_generation_prompt"} -> {"tokens"}."""
+            if isinstance(req.get("messages"), list):
+                messages, tools, kw = openai_to_messages(req)
+                text = svc.render_prompt(messages, tools, {**kw, "add_generation_prompt": bool(req.get("add_generation_prompt", True))})
+            else:
+                text = req.get("prompt") or ""
+            toks = svc.tok.encode(text, parse_special=True)
+            self._json(200, {"tokens": toks, "count": len(toks), "max_model_len": svc.engine.max_context if svc.engine else None})
+
+        def _detokenize(self, req):
+            self._json(200, {"prompt": svc.tok.decode([int(t) for t in req.get("tokens") or []])})
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
