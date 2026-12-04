@@ -1095,6 +1095,11 @@ struct Options {
     int conversation_cache_slots = 4;
     int conversation_cache_swap_block_mib = strata::core::conversation_cache_swap_default_block_mib;
     int64_t conversation_cache_min_free_mib = 2560;
+    /// --conversation-cache-capture-floor-mib N: the RAM that must stay available WHILE a park is captured (the copy is transient: written to
+    /// the SSD tier and freed when the floor after the capture is below --conversation-cache-min-free-mib).  -1 = the same as min-free (the
+    /// earlier behaviour: a park the floor refuses is thrown away).  A lower value than min-free lets a busy host keep its RAM floor for other
+    /// programs while long conversations still reach the SSD tier; the dip is the snapshot size for the length of the capture.
+    int64_t conversation_cache_capture_floor_mib = -1;
     /// --serve: park only conversations of at least this many tokens.  Every parked conversation costs one of
     /// conversation_cache_slots whatever its length, so without it a client that interleaves short side requests
     /// with one long conversation evicts the long one (oldest first).  0 = park every conversation.
@@ -1124,6 +1129,12 @@ struct Options {
     /// replaces it.  Off by default (a per-process folder, removed at the end).
     bool conversation_spill_persist = false;
     int64_t conversation_spill_mib = -1;
+    /// --conversation-spill-ttl-s N: an SSD entry not used for N seconds is dropped (0 = never; checked at each spill and each lookup).
+    int64_t conversation_spill_ttl_s = 0;
+    /// --conversation-spill-max-entries N: at most N conversations on the SSD (0 = no limit besides the byte cap).
+    int64_t conversation_spill_max_entries = 0;
+    /// --conversation-spill-evict lru|fifo|largest: which SSD entry goes when the byte cap or the entry limit needs room.
+    std::string conversation_spill_evict = "lru";
     bool session_save_reclaim = false;
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
@@ -1301,6 +1312,11 @@ void usage() {
                  "  --conversation-cache-swap-block-mib N  --serve: host K/V exchange block, 0..256 MiB (default 0: off)\n"
                  "  --conversation-cache-min-free-mib N  --serve: RAM floor (under MemAvailable, the cgroup limits and\n"
                  "                       --memory-limit-mib) when parking, saving or restoring a session (default 2560)\n"
+                 "  --conversation-cache-capture-floor-mib N  --serve: RAM floor while a park is captured (default: min-free).\n"
+                 "                       Lower than min-free: a copy that then breaks min-free goes to the SSD tier instead of being dropped\n"
+                 "  --conversation-spill-ttl-s N  --serve: drop an SSD-tier conversation not used for N seconds (default 0 = never)\n"
+                 "  --conversation-spill-max-entries N  --serve: at most N conversations in the SSD tier (default 0 = bytes only)\n"
+                 "  --conversation-spill-evict lru|fifo|largest  --serve: which SSD entry goes when room is needed (default lru)\n"
                  "  --memory-limit-mib N  --serve: the total RAM (MiB) this engine's container or cgroup may use, when\n"
                  "                       the container cannot see its real limit (also STRATA_MEMORY_LIMIT_MIB; the flag\n"
                  "                       wins; 0 = none). Parking and session save/restore keep their floor under it\n"
@@ -4227,6 +4243,26 @@ int main(int argc, char** argv) {
             else if (a == "--conversation-spill-mib") o.conversation_spill_mib = number;
             else if (a == "--memory-limit-mib") o.memory_limit_mib = number;
             else o.conversation_cache_slots = (int) number;
+        }
+        else if (a == "--conversation-cache-capture-floor-mib" || a == "--conversation-spill-ttl-s" || a == "--conversation-spill-max-entries") {
+            const std::string value = next(a.c_str());
+            int64_t number = 0;
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 || number > INT64_MAX / (1024 * 1024)) {
+                std::fprintf(stderr, "%s needs a nonnegative integer within range\n", a.c_str());
+                return 2;
+            }
+            if (a == "--conversation-cache-capture-floor-mib") o.conversation_cache_capture_floor_mib = number;
+            else if (a == "--conversation-spill-ttl-s") o.conversation_spill_ttl_s = number;
+            else o.conversation_spill_max_entries = number;
+        }
+        else if (a == "--conversation-spill-evict") {
+            o.conversation_spill_evict = next("--conversation-spill-evict");
+            strata::core::ConversationSpill::Evict probe;
+            if (!strata::core::ConversationSpill::parse_evict(o.conversation_spill_evict, probe)) {
+                std::fprintf(stderr, "--conversation-spill-evict needs lru, fifo or largest\n");
+                return 2;
+            }
         }
         else if (a == "--conversation-spill-persist") o.conversation_spill_persist = true;
         else if (a == "--conversation-spill-dir") o.conversation_spill_dir = next("--conversation-spill-dir");
@@ -14216,6 +14252,17 @@ int main(int argc, char** argv) {
             }
             if (cap > 0 && !spill.open(root, cap, why, &cleaned, persist_id ? &*persist_id : nullptr, &adopted)) cap = 0;
             if (cap > 0) {
+                strata::core::ConversationSpill::Policy pol;
+                pol.ttl_s = o.conversation_spill_ttl_s;
+                pol.max_entries = (size_t) o.conversation_spill_max_entries;
+                strata::core::ConversationSpill::parse_evict(o.conversation_spill_evict, pol.evict);
+                spill.set_policy(pol);
+                if (pol.ttl_s > 0 || pol.max_entries > 0 || o.conversation_spill_evict != "lru")
+                    std::fprintf(stderr, "strata serve: conversation cache: SSD tier policy: idle TTL %lld s, at most %zu entries, evict %s\n",
+                                 (long long) pol.ttl_s, pol.max_entries, o.conversation_spill_evict.c_str());
+                spill.expire();   // (entries adopted from the last run that are already idle past the TTL)
+            }
+            if (cap > 0) {
                 std::fprintf(stderr, "strata serve: conversation cache: SSD tier in %s, up to %llu MiB%s%s\n", spill.dir().string().c_str(),
                              (unsigned long long) (cap >> 20),
                              cleaned ? (", " + std::to_string(cleaned) + " folder" + (cleaned == 1 ? "" : "s") +
@@ -14509,6 +14556,10 @@ int main(int argc, char** argv) {
             const auto t0 = Clock::now();
             try {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+                // the floor while the copy is made: lower than `floor` only when --conversation-cache-capture-floor-mib says so; the
+                // copy then stays in RAM only if `floor` still holds after it, else it goes to the SSD tier (spill_put below)
+                const uint64_t capture_floor = o.conversation_cache_capture_floor_mib >= 0 && spill.enabled()
+                    ? std::min<uint64_t>(floor, (uint64_t) o.conversation_cache_capture_floor_mib * 1024 * 1024) : floor;
                 const size_t retained = reuse.bytes() + stage_retained;
                 const size_t additional = estimate > retained ? estimate - retained : 0;
                 // The physical-RAM gate: the incoming snapshot has to fit beside the floor.  make_room()
@@ -14527,7 +14578,7 @@ int main(int argc, char** argv) {
                 auto admit = [&] {
                     mem = strata::core::sample_host_memory();
                     return strata::core::conversation_memory_admit(
-                        mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor);
+                        mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, capture_floor);
                 };
                 // STRATA_PARK_SEGPOOL_MIB: the pool's idle bytes are the first RAM to go back (before the heap and before any
                 // parked conversation), so the pool never makes this check fail where it would pass without it
@@ -14555,7 +14606,7 @@ int main(int argc, char** argv) {
                         },
                         conversations.slots(),
                         // #2253: short by more than every parked conversation that may go holds: none is evicted
-                        (uint64_t) additional > UINT64_MAX - floor ? UINT64_MAX : (uint64_t) additional + floor,
+                        (uint64_t) additional > UINT64_MAX - capture_floor ? UINT64_MAX : (uint64_t) additional + capture_floor,
                         (uint64_t) conversations.evictable_bytes());
                     fits = r.fits;
                     evicted = r.evicted;
@@ -14569,7 +14620,7 @@ int main(int argc, char** argv) {
                 }
                 if (!fits) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked%s%s)\n",
-                                 additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
+                                 additional >> 20, (long long) (capture_floor >> 20), ram_note(mem).c_str(),
                                  evicted, conversations.size(),
                                  no_progress ? "; the last eviction gave no memory back, so the rest stay parked" : "",
                                  cannot_help_note.c_str());
@@ -19688,6 +19739,7 @@ int main(int argc, char** argv) {
             }
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
             if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
+                spill.expire();   // --conversation-spill-ttl-s: an idle entry is not offered
                 const auto sp = spill.best(ids, req_imgs, want_cvec);
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
                 if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id) {

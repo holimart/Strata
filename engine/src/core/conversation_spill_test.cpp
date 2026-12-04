@@ -412,6 +412,80 @@ int main() {
         }
         sp.close();
     }
+    // the forgetting policy: idle TTL, entry count, eviction order (--conversation-spill-ttl-s / -max-entries / -evict)
+    {
+        auto img = [](std::vector<int32_t> ids, size_t kib) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.gdn.assign(kib << 10, 1);
+            s.cvec = true;
+            return s;
+        };
+        const SessionFileIdentity id{11, 22};
+        std::string e2;
+        ConversationSpill::Evict ev{};
+        check(ConversationSpill::parse_evict("fifo", ev) && ev == ConversationSpill::Evict::fifo && ConversationSpill::parse_evict("largest", ev) &&
+              !ConversationSpill::parse_evict("random", ev), "evict names");
+        {   // TTL: an entry idle longer than the TTL goes at the next put / expire(); a use (take) refreshes it
+            ConversationSpill sp;
+            check(sp.open(root, uint64_t(64) << 20, e2), "ttl: open");
+            sp.set_policy({100, 0, ConversationSpill::Evict::lru});
+            check(sp.put(img({1}, 64), id, e2) && sp.put(img({2}, 64), id, e2) && sp.size() == 2, "ttl: two entries");
+            const int64_t t0 = ConversationSpill::steady_now_s();
+            check(sp.expire(t0 + 50) == 0 && sp.size() == 2, "ttl: not idle long enough");
+            const auto f1 = sp.entry(0).file;
+            check(sp.expire(t0 + 101) == 2 && sp.size() == 0 && !fs::exists(f1) && sp.bytes() == 0, "ttl: both idle, files and bytes gone");
+            sp.set_policy({0, 0, ConversationSpill::Evict::lru});
+            check(sp.put(img({3}, 64), id, e2) && sp.expire(t0 + 100000) == 0 && sp.size() == 1, "ttl 0 = never");
+            sp.close();
+        }
+        {   // max entries, with each policy
+            for (int pol = 0; pol < 3; ++pol) {
+                ConversationSpill sp;
+                check(sp.open(root, uint64_t(64) << 20, e2), "count: open");
+                sp.set_policy({0, 2, (ConversationSpill::Evict) pol});
+                check(sp.put(img({1}, 512), id, e2) && sp.put(img({2}, 64), id, e2), "count: two entries");
+                check(sp.best(std::vector<int32_t>{1, 9}, {}, true).tokens == 1, "count: entry 1 is listed");
+                check(sp.put(img({3}, 64), id, e2) && sp.size() == 2, "count: the third leaves two");
+                const bool has1 = sp.best(std::vector<int32_t>{1, 9}, {}, true).tokens == 1;
+                const bool has2 = sp.best(std::vector<int32_t>{2, 9}, {}, true).tokens == 1;
+                const bool has3 = sp.best(std::vector<int32_t>{3, 9}, {}, true).tokens == 1;
+                check(has3, "count: the entry just written stays");
+                if (pol == 0 || pol == 1) check(!has1 && has2, "count: lru / fifo drop the oldest (entry 1)");
+                if (pol == 2) check(has2 && !has1, "count: largest drops the biggest (entry 1)");
+                sp.close();
+            }
+        }
+        {   // fifo vs lru in a persistent folder, where a take keeps the entry and refreshes its use
+            const fs::path pr = fs::temp_directory_path() / ("strata-spill-pol-" + std::to_string(std::random_device{}()));
+            for (int pol = 0; pol < 2; ++pol) {
+                ConversationSpill sp;
+                size_t adopted = 0;
+                check(sp.open(pr, uint64_t(64) << 20, e2, nullptr, &id, &adopted) && sp.persistent(), "pol: open persistent");
+                sp.set_policy({0, 2, (ConversationSpill::Evict) pol});
+                uint64_t s1 = 0;
+                check(sp.put(img({1}, 64), id, e2, &s1) && sp.put(img({2}, 64), id, e2), "pol: two entries");
+                SavedConversation back;
+                check(sp.take_serial(s1, id, {}, back, e2) && sp.size() == 2, "pol: a use keeps the entry");
+                check(sp.put(img({3}, 64), id, e2) && sp.size() == 2, "pol: third leaves two");
+                const bool has1 = sp.best(std::vector<int32_t>{1, 9}, {}, true).tokens == 1;
+                check(pol == 0 ? (has1 && sp.best(std::vector<int32_t>{2, 9}, {}, true).tokens == 0)
+                               : (!has1 && sp.best(std::vector<int32_t>{2, 9}, {}, true).tokens == 1),
+                      pol == 0 ? "lru keeps the used entry, drops the idle one" : "fifo drops the oldest written although it was used");
+                sp.close();
+                fs::remove_all(pr, ec);
+            }
+        }
+        {   // the byte cap uses the policy too: two 1.5 MiB entries fit, a third pushes the biggest out under "largest"
+            ConversationSpill sp;
+            check(sp.open(root, uint64_t(6) << 20, e2), "bytes: open");
+            sp.set_policy({0, 0, ConversationSpill::Evict::largest});
+            check(sp.put(img({1}, 2048), id, e2) && sp.put(img({2}, 256), id, e2), "bytes: a big and a small entry");
+            check(sp.put(img({3}, 2048), id, e2), "bytes: a third needs room");
+            check(sp.best(std::vector<int32_t>{2, 9}, {}, true).tokens == 1 && sp.best(std::vector<int32_t>{3, 9}, {}, true).tokens == 1, "bytes: the small one and the new one stay");
+            sp.close();
+        }
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

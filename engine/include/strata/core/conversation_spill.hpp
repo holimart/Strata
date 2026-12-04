@@ -17,6 +17,7 @@
 #include "strata/core/conversation_file.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <cstdint>
@@ -277,9 +278,31 @@ public:
         uint64_t bytes = 0;
         bool cvec = false;
         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
+        int64_t created_s = 0, touched_s = 0;            // seconds on the steady clock: written, last used (the idle TTL and the fifo order)
         ConversationCheckpoint live;                     // ids and images only
         std::vector<ConversationCheckpoint> checkpoints;   // ids and images only
     };
+
+    /// How the tier forgets (all off by default = the earlier behaviour: byte cap, least recently used first).
+    ///   ttl_s       an entry not used for this many seconds is dropped (0 = never); checked at every put and by expire()
+    ///   max_entries at most this many remembered conversations (0 = no limit); the policy picks the victim
+    ///   evict       which entry goes when the byte cap or max_entries needs room: lru (least recently used), fifo (oldest written),
+    ///               largest (biggest file).  An entry the one being written extends always goes first.
+    enum class Evict { lru, fifo, largest };
+    struct Policy { int64_t ttl_s = 0; size_t max_entries = 0; Evict evict = Evict::lru; };
+    static bool parse_evict(const std::string& v, Evict& out) {
+        if (v == "lru") out = Evict::lru; else if (v == "fifo") out = Evict::fifo; else if (v == "largest") out = Evict::largest; else return false;
+        return true;
+    }
+    void set_policy(const Policy& p) { std::lock_guard<std::mutex> lk(mu_); policy_ = p; }
+    /// Drops the entries idle longer than the TTL (`now_s`: steady-clock seconds; default now).  Returns how many went.
+    size_t expire(int64_t now_s = steady_now_s()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return expire_locked(now_s);
+    }
+    static int64_t steady_now_s() {
+        return (int64_t) std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
 
     /// `persist`: the tier lives in the stable folder of persist->model and keeps its entries across restarts: those of the files
     /// whose identity is `*persist` (model and config) are adopted (`*adopted` counts them, oldest use first), any other file of
@@ -325,12 +348,13 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
+            expire_locked(steady_now_s());
             while (!budget_.reserve(need)) {
                 if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
                 size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
                 for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
                     if (superseded_by(entries_[i], image)) victim = i;
-                drop_locked(victim != SIZE_MAX ? victim : lru_locked());
+                drop_locked(victim != SIZE_MAX ? victim : victim_locked(SIZE_MAX));
             }
             serial = next_serial_++;
             f = ns_.file_for(serial);
@@ -358,11 +382,14 @@ public:
         }
         if (!ok) return false;
         e.used = ++tick_;
+        e.created_s = e.touched_s = steady_now_s();
         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
         for (size_t i = entries_.size(); i-- > 0;)
             if (superseded_by(entries_[i], image)) drop_locked(i);
         entries_.push_back(std::move(e));
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (a file larger than its estimate)
+        while (budget_.over() && entries_.size() > 1) drop_locked(victim_locked(entries_.size() - 1));   // (a file larger than its estimate)
+        while (policy_.max_entries > 0 && entries_.size() > policy_.max_entries && entries_.size() > 1)
+            drop_locked(victim_locked(entries_.size() - 1));   // (the count limit; the entry just written stays)
         if (serial_out) *serial_out = serial;
         return true;
     }
@@ -396,6 +423,7 @@ public:
             const size_t i = index_locked(serial);
             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
             f = entries_[i].file;
+            entries_[i].touched_s = steady_now_s();
             if (ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
                 entries_[i].used = ++tick_;
                 std::error_code ec;
@@ -474,6 +502,29 @@ private:
     }
     bool persistent_now() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
+    size_t expire_locked(int64_t now_s) {
+        if (policy_.ttl_s <= 0) return 0;
+        size_t n = 0;
+        for (size_t i = entries_.size(); i-- > 0;)
+            if (now_s - entries_[i].touched_s > policy_.ttl_s) { drop_locked(i); ++n; }
+        return n;
+    }
+    /// The entry the policy drops next, never `keep` (SIZE_MAX: any); the list is not empty.
+    size_t victim_locked(size_t keep) const {
+        size_t b = SIZE_MAX;
+        auto worse = [&](size_t i, size_t j) {   // is entry i a better victim than j?
+            switch (policy_.evict) {
+                case Evict::fifo: return entries_[i].created_s != entries_[j].created_s ? entries_[i].created_s < entries_[j].created_s
+                                                                                       : entries_[i].serial < entries_[j].serial;
+                case Evict::largest: return entries_[i].bytes != entries_[j].bytes ? entries_[i].bytes > entries_[j].bytes
+                                                                                  : entries_[i].used < entries_[j].used;
+                default: return entries_[i].used < entries_[j].used;
+            }
+        };
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (i != keep && (b == SIZE_MAX || worse(i, b))) b = i;
+        return b == SIZE_MAX ? 0 : b;
+    }
     size_t lru_locked() const {
         size_t b = 0;
         for (size_t i = 1; i < entries_.size(); ++i)
@@ -598,8 +649,12 @@ private:
             if (!listed) { std::error_code e2; fs::remove_all(p, e2); }
         }
         std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t != b.t ? a.t < b.t : a.e.serial < b.e.serial; });
+        const auto now_ft = fs::file_time_type::clock::now();
+        const int64_t now_s = steady_now_s();
         for (auto& f : found) {
             f.e.used = ++tick_;
+            const int64_t age = std::max<int64_t>(0, (int64_t) std::chrono::duration_cast<std::chrono::seconds>(now_ft - f.t).count());
+            f.e.created_s = f.e.touched_s = now_s - age;   // (the index file's time is the last use)
             if (f.e.serial >= next_serial_) next_serial_ = f.e.serial + 1;
             budget_.used += f.e.bytes;
             entries_.push_back(std::move(f.e));
@@ -621,6 +676,7 @@ private:
         return s;
     }
     mutable std::mutex mu_;
+    Policy policy_;
     SpillNamespace ns_;
     SpillBudget budget_;
     std::vector<Entry> entries_;
