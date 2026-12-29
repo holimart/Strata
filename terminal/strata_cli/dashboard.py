@@ -20,7 +20,7 @@ from rich.text import Text
 
 from strata_cli import nav
 from strata_cli.client import complete_slots
-from strata_cli.render import (_queue_wait, activity_continuity_notice, activity_label, display_width,
+from strata_cli.render import (cache_lines, gateway_text, slot_text, _queue_wait, activity_continuity_notice, activity_label, display_width,
                                field, group_occupancy, number, safe)
 
 
@@ -95,7 +95,8 @@ class MonitorHistory:
             self.instance = instance
         value = (snapshot.get("rates") or {}).get("aggregate_output_tok_s")
         self.output_rate.append(self._sample(value))
-        self.prefill_rate.append(self._sample((snapshot.get("rates") or {}).get("prefill_tok_s")))
+        r = snapshot.get("rates") or {}
+        self.prefill_rate.append(self._sample(r.get("prompt_read_tok_s") if r.get("prompt_read_tok_s") is not None else r.get("prefill_tok_s")))
         self.answer_rate.append(self._sample((snapshot.get("rates") or {}).get("answer_tok_s")))
         work = snapshot.get("work") or {}
         self.batch_rows.append(self._sample(_current_batch_value(work, "effective_rows_window")))
@@ -540,10 +541,10 @@ def _visual_overview(snapshot: dict, history: MonitorHistory, *, width: int, hei
     topology = snapshot.get("topology") or {}
     slots = complete_slots(work)
     output = rates.get("aggregate_output_tok_s") if live else None
-    prefill = rates.get("prefill_tok_s") if live else None
+    prefill = (rates.get("prompt_read_tok_s") if rates.get("prompt_read_tok_s") is not None else rates.get("prefill_tok_s")) if live else None
     answer = rates.get("answer_tok_s") if live else None
     hero = [Text(f"{safe(model.get('id'), 35)}   "
-                 f"{number(work.get('active'))} active  ·  {number(work.get('queued'))} pre-admit",
+                 f"{number(work.get('active'))} active  ·  {number(work.get('queued'))} pre-admit{gateway_text(snapshot).replace('  Gateway', '  ·  gateway')}",
                  style=dim, no_wrap=True)]
     hero.extend(_big_rate(output, cyan, glyphs))
     hero.append(Text(f"{number(output, '', 1)} tok/s  ·  ALL REQUESTS",
@@ -805,12 +806,14 @@ def render_dashboard(snapshot: dict, *, width: int, height: int, history: Monito
                 f"State  {model_state}  |  {number(work.get('active'))} in flight"),
                (f"Queue  {number(work.get('waiting'))} engine  {number(work.get('queued'))} pre-admit" if compact else
                 f"Queue  {number(work.get('waiting'))} engine  /  {number(work.get('queued'))} pre-admit")]
+    if gateway_text(snapshot):                       # the gateway's own queue, on its own line (the panel is narrow)
+        serving.append(gateway_text(snapshot).strip())
     progress = _prompt_progress(work, compact, glyphs) if live else None
     if progress:
         serving.append(progress)
     telemetry_unavailable = (snapshot.get("quality") or {}).get("telemetry") == "unavailable"
     answer = number(rates.get('answer_tok_s') if live else None, '', 1)
-    prompt = number(rates.get('prefill_tok_s') if live else None, '', 1)
+    prompt = number((rates.get('prompt_read_tok_s') if rates.get('prompt_read_tok_s') is not None else rates.get('prefill_tok_s')) if live else None, '', 1)
     aggregate = number(rates.get('aggregate_output_tok_s') if live else None, ' tok/s', 1)
     performance = ([f"P {prompt}  A {answer} tok/s", f"All {aggregate} server"] if compact else
                    [f"Prompt {prompt}  Answer {answer} tok/s", f"Aggregate {aggregate} server"])
@@ -839,6 +842,8 @@ def render_dashboard(snapshot: dict, *, width: int, height: int, history: Monito
                     f"active {number(_current_batch_value(work, 'batch_active_rows_window'), '', 1)}")
         batch[2] = (f"Admit {number(work.get('admission_reserved'))}/{number(work.get('admission_limit'))}  "
                     f"oldest {number(work.get('oldest_queue_s'), 's', 1)}")
+    if slot_text(work):                              # decoding / reading / parked / idle, and the K/V the slots hold
+        batch.insert(1, slot_text(work).replace("Slots ", "", 1) if compact else slot_text(work))
     phases = _slot_phases(work, compact)
     if phases:
         batch.append(phases.replace("Phases  ", "") if compact else phases)
@@ -890,6 +895,9 @@ def render_dashboard(snapshot: dict, *, width: int, height: int, history: Monito
                                 color=color, theme=theme, filter_text=filter_text)
     left_sections = [(serving, "SERVING"), (performance, "PERFORMANCE"),
                      (batch, "BATCHING / PARALLEL")]
+    tier_lines = cache_lines(snapshot, 60, short=True)
+    if tier_lines and not compact:                   # per tier hits / parks / drops and the cold misses (serve /metrics cache_tiers)
+        left_sections.append((tier_lines[1:], "CONVERSATION CACHE"))
     if width >= 100 and height >= 40:
         totals = snapshot.get("totals") or {}
         left_sections.extend([

@@ -319,9 +319,43 @@ public:
 #endif
         uint64_t used = 0;                               // last use (written, matched-and-read): the least recently used goes first
         bool peer = false;                               // parked by another replica: read-only here (never evicted, never deleted)
+        int64_t created_s = 0, touched_s = 0;            // seconds on the steady clock: written, last used (the idle TTL and the fifo order)
         ConversationCheckpoint live;                     // ids and images only
         std::vector<ConversationCheckpoint> checkpoints;   // ids and images only
     };
+
+    /// How the tier forgets (all off by default = the earlier behaviour: byte cap, least recently used first).
+    ///   ttl_s       an entry not used for this many seconds is dropped (0 = never); checked at every put and by expire()
+    ///   max_entries at most this many remembered conversations (0 = no limit); the policy picks the victim
+    ///   evict       which entry goes when the byte cap or max_entries needs room: lru (least recently used), fifo (oldest written),
+    ///               largest (biggest file).  An entry the one being written extends always goes first.
+    enum class Evict { lru, fifo, largest };
+    struct Policy { int64_t ttl_s = 0; size_t max_entries = 0; Evict evict = Evict::lru; };
+    static bool parse_evict(const std::string& v, Evict& out) {
+        if (v == "lru") out = Evict::lru; else if (v == "fifo") out = Evict::fifo; else if (v == "largest") out = Evict::largest; else return false;
+        return true;
+    }
+    void set_policy(const Policy& p) { std::lock_guard<std::mutex> lk(mu_); policy_ = p; }
+    /// Why an entry left the tier (the counters below; for metrics): `cap` the byte cap needed room, `entries` the entry limit, `ttl` the
+    /// idle TTL, `superseded` a grown copy of the same conversation replaced it (not a loss), `unreadable` it did not read back,
+    /// `reclaimed` its image went back to RAM (not a loss), `cleared` clear() / close().
+    enum class Drop { cap, entries, ttl, superseded, unreadable, reclaimed, cleared };
+    /// Lifetime counters of this tier (this process): writes and reads in bytes, entries dropped by reason.
+    struct Stats {
+        uint64_t puts = 0, put_bytes = 0, put_failed = 0, takes = 0, take_bytes = 0, take_failed = 0;
+        uint64_t drops_cap = 0, drops_entries = 0, drops_ttl = 0, drops_superseded = 0, drops_unreadable = 0, drops_reclaimed = 0,
+                 drops_cleared = 0;
+        uint64_t dropped_bytes_lost = 0;   // bytes of entries dropped for cap / entries / ttl / unreadable (what the tier forgot)
+    };
+    Stats stats() const { std::lock_guard<std::mutex> lk(mu_); return stats_; }
+    /// Drops the entries idle longer than the TTL (`now_s`: steady-clock seconds; default now).  Returns how many went.
+    size_t expire(int64_t now_s = steady_now_s()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return expire_locked(now_s);
+    }
+    static int64_t steady_now_s() {
+        return (int64_t) std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
 
     /// `persist`: the tier lives in the stable folder of persist->model and keeps its entries across restarts: those of the files
     /// whose identity is `*persist` (model and config) are adopted (`*adopted` counts them, oldest use first), any other file of
@@ -397,13 +431,15 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
+            expire_locked(steady_now_s());
             while (!budget_.reserve(need)) {
                 size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
                 for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
                     if (superseded_by(entries_[i], image)) victim = i;
-                if (victim == SIZE_MAX) victim = lru_locked();
+                if (victim != SIZE_MAX) { drop_locked(victim, Drop::superseded); continue; }
+                victim = victim_locked(SIZE_MAX);
                 if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
-                drop_locked(victim);
+                drop_locked(victim, Drop::cap);
             }
             serial = next_serial_++;
             f = ns_.file_for(serial);
@@ -413,6 +449,8 @@ public:
         if (!ok) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
+            std::lock_guard<std::mutex> lk(mu_);
+            ++stats_.put_failed;
         }
         Entry e;
         if (ok) {
@@ -434,15 +472,23 @@ public:
             return false;
         }
         if (!ok) return false;
+        ++stats_.puts;
+        stats_.put_bytes += written;
         e.used = ++tick_;
+        e.created_s = e.touched_s = steady_now_s();
         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image)) drop_locked(i);
+            if (superseded_by(entries_[i], image)) drop_locked(i, Drop::superseded);
         entries_.push_back(std::move(e));
         while (budget_.over() && entries_.size() > 1) {   // (a file larger than its estimate)
-            const size_t victim = lru_locked();
+            const size_t victim = victim_locked(entries_.size() - 1);
             if (victim == SIZE_MAX) break;
-            drop_locked(victim);
+            drop_locked(victim, Drop::cap);
+        }
+        while (policy_.max_entries > 0 && own_locked() > policy_.max_entries && own_locked() > 1) {   // (the count limit; the entry just written stays)
+            const size_t victim = victim_locked(entries_.size() - 1);
+            if (victim == SIZE_MAX) break;
+            drop_locked(victim, Drop::entries);
         }
         if (serial_out) *serial_out = serial;
         return true;
@@ -491,6 +537,7 @@ public:
             peer = entries_[i].peer;
             keep = peer || ns_.persistent();
             entries_[i].used = ++tick_;
+            entries_[i].touched_s = steady_now_s();
             if (!peer) {   // kept: a restart finds it again; the next spill that extends it replaces it
                 std::error_code ec;
                 std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
@@ -512,6 +559,10 @@ public:
         }
         const bool short_of_ram = !ok && st.error == SessionError::memory;
         if (ram_short) *ram_short = short_of_ram;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (ok) { ++stats_.takes; stats_.take_bytes += read; } else ++stats_.take_failed;
+        }
         if (!keep) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
@@ -520,7 +571,7 @@ public:
             const size_t i = index_locked(serial);
             if (i != SIZE_MAX) {
                 if (entries_[i].peer) entries_.erase(entries_.begin() + (std::ptrdiff_t) i);   // (another replica's file stays)
-                else drop_locked(i);   // (a file that does not read back is not tried again; one refused for RAM is)
+                else drop_locked(i, Drop::unreadable);   // (a file that does not read back is not tried again; one refused for RAM is)
             }
         }
         if (ok) out = std::move(image);
@@ -536,13 +587,13 @@ public:
         return take_serial(serial, id, limits, out, error);
     }
 
-    void drop(size_t i) { std::lock_guard<std::mutex> lk(mu_); drop_locked(i); }
-    /// Drops entry `serial` and its file; false when it was not listed.
-    bool drop_serial(uint64_t serial) {
+    void drop(size_t i) { std::lock_guard<std::mutex> lk(mu_); drop_locked(i, Drop::cleared); }
+    /// Drops entry `serial` and its file; false when it was not listed.  `why`: the counter it goes under.
+    bool drop_serial(uint64_t serial, Drop why = Drop::unreadable) {
         std::lock_guard<std::mutex> lk(mu_);
         const size_t i = index_locked(serial);
         if (i == SIZE_MAX) return false;
-        drop_locked(i);
+        drop_locked(i, why);
         return true;
     }
     /// A snapshot of the same conversation is being parked, grown past these tokens: deletes the entries (file and index file)
@@ -561,10 +612,10 @@ public:
         for (size_t i = entries_.size(); i-- > 0;)
 #ifdef STRATA_WITH_LOOP
             if (!(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec, loop_key)) &&
-                superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+                superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i, Drop::superseded); }
 #else
             if (!(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec)) &&
-                superseded_by(entries_[i], ids, imgs, cvec, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+                superseded_by(entries_[i], ids, imgs, cvec, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i, Drop::superseded); }
 #endif
         return out;
     }
@@ -572,7 +623,7 @@ public:
     size_t clear() {
         std::lock_guard<std::mutex> lk(mu_);
         const size_t n = entries_.size();
-        while (!entries_.empty()) drop_locked(entries_.size() - 1);
+        while (!entries_.empty()) drop_locked(entries_.size() - 1, Drop::cleared);
         return n;
     }
     /// Read-only, before a start: the on-disk bytes (session and index files) of the valid entries in the stable folder of
@@ -598,7 +649,7 @@ public:
     }
     void close() {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!ns_.persistent()) while (!entries_.empty()) drop_locked(entries_.size() - 1);   // (a stable folder keeps its entries)
+        if (!ns_.persistent()) while (!entries_.empty()) drop_locked(entries_.size() - 1, Drop::cleared);   // (a stable folder keeps its entries)
         entries_.clear();
         peers_.clear();
         ns_.close();
@@ -690,6 +741,34 @@ private:
         return m;
     }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
+    size_t expire_locked(int64_t now_s) {
+        if (policy_.ttl_s <= 0) return 0;
+        size_t n = 0;
+        for (size_t i = entries_.size(); i-- > 0;)
+            if (!entries_[i].peer && now_s - entries_[i].touched_s > policy_.ttl_s) { drop_locked(i, Drop::ttl); ++n; }
+        return n;
+    }
+    /// The entry the policy drops next, never `keep` (SIZE_MAX: any) and never a peer's; SIZE_MAX when there is none.
+    size_t victim_locked(size_t keep) const {
+        size_t b = SIZE_MAX;
+        auto worse = [&](size_t i, size_t j) {   // is entry i a better victim than j?
+            switch (policy_.evict) {
+                case Evict::fifo: return entries_[i].created_s != entries_[j].created_s ? entries_[i].created_s < entries_[j].created_s
+                                                                                       : entries_[i].serial < entries_[j].serial;
+                case Evict::largest: return entries_[i].bytes != entries_[j].bytes ? entries_[i].bytes > entries_[j].bytes
+                                                                                  : entries_[i].used < entries_[j].used;
+                default: return entries_[i].used < entries_[j].used;
+            }
+        };
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (i != keep && !entries_[i].peer && (b == SIZE_MAX || worse(i, b))) b = i;
+        return b;
+    }
+    size_t own_locked() const {   // entries this process wrote
+        size_t n = 0;
+        for (const auto& e : entries_) n += e.peer ? 0 : 1;
+        return n;
+    }
     /// the least recently used entry this process wrote (SIZE_MAX: none - a peer's entries are never evicted here)
     size_t lru_locked() const {
         size_t b = SIZE_MAX;
@@ -868,11 +947,15 @@ private:
             }
         }
         std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t != b.t ? a.t < b.t : a.e.serial < b.e.serial; });
+        const auto now_ft = fs::file_time_type::clock::now();
+        const int64_t now_s = steady_now_s();
         for (auto& f : found) {
             f.e.serial = prefix | f.e.serial;
             if (peer && index_locked(f.e.serial) != SIZE_MAX) continue;   // (listed by an earlier look)
             f.e.peer = peer;
             f.e.used = ++tick_;
+            const int64_t age = std::max<int64_t>(0, (int64_t) std::chrono::duration_cast<std::chrono::seconds>(now_ft - f.t).count());
+            f.e.created_s = f.e.touched_s = now_s - age;   // (the index file's time is the last use)
             if (!peer) {
                 if (f.e.serial >= next_serial_) next_serial_ = f.e.serial + 1;
                 budget_.used += f.e.bytes;
@@ -886,15 +969,26 @@ private:
         while (budget_.over() && entries_.size() > 1) {   // (the cap is now smaller than what was kept)
             const size_t victim = lru_locked();
             if (victim == SIZE_MAX) break;
-            drop_locked(victim);
+            drop_locked(victim, Drop::cap);
         }
         return entries_.size();
     }
-    void drop_locked(size_t i) {
+    void drop_locked(size_t i, Drop why = Drop::cleared) {
         if (entries_.at(i).peer) {   // another replica's file: only forgotten here, never deleted
             entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             return;
         }
+        switch (why) {
+            case Drop::cap: ++stats_.drops_cap; break;
+            case Drop::entries: ++stats_.drops_entries; break;
+            case Drop::ttl: ++stats_.drops_ttl; break;
+            case Drop::superseded: ++stats_.drops_superseded; break;
+            case Drop::unreadable: ++stats_.drops_unreadable; break;
+            case Drop::reclaimed: ++stats_.drops_reclaimed; break;
+            default: ++stats_.drops_cleared; break;
+        }
+        if (why == Drop::cap || why == Drop::entries || why == Drop::ttl || why == Drop::unreadable)
+            stats_.dropped_bytes_lost += entries_.at(i).bytes;
         std::error_code ec;
         std::filesystem::remove(meta_path(entries_.at(i).file), ec);
         std::filesystem::remove(entries_.at(i).file, ec);
@@ -908,6 +1002,7 @@ private:
         return s;
     }
     mutable std::mutex mu_;
+    Policy policy_;
     SpillNamespace ns_;
     /// another replica's SSD tier folder (read-only) and where it lives
     struct Peer { std::filesystem::path path; std::unique_ptr<SpillNamespace> ns; };
@@ -915,6 +1010,7 @@ private:
     SessionFileIdentity peer_id_{};                     // the identity peer folders are read with
     std::chrono::steady_clock::time_point last_peer_scan_{};
     SpillBudget budget_;
+    Stats stats_;
     std::vector<Entry> entries_;
     uint64_t next_serial_ = 1, tick_ = 0;
 };

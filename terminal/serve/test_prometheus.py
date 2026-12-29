@@ -100,7 +100,7 @@ class Units(unittest.TestCase):
         lab = 'model_name="m"'
         self.assertEqual(got[("strata:live_state", lab + ',state="reading"')], 1)
         self.assertEqual(got[("strata:live_state", lab + ',state="generating"')], 0)
-        self.assertEqual(got[("strata:live_prompt_read", lab)], 300)
+        self.assertEqual(got[("strata:newest_request_prompt_read", lab)], 300)
         self.assertEqual(got[("strata:totals_decode_seconds_total", lab)], 2.0)
         self.assertEqual(got[("strata:last_hit_rate", lab)], 0.97)
         self.assertEqual(got[("strata:gpu_util", lab + ',gpu="1"')], 50)

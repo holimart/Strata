@@ -199,6 +199,7 @@ from serve.server_parts.opencc_filter import (  # opt-in Simplified<->Traditiona
     ToolArgDisplayFilter,
     open_converter,
 )
+from serve.server_parts.cache_lookup import CcqMailbox, HintBox, describe as describe_lookup
 from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file split)
     ByteTokenizer,
     ClientGone,
@@ -376,6 +377,8 @@ from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
+from serve import metrics_agg  # noqa: E402
+from serve.metrics_agg import TierCounters, strip_log_timestamp  # noqa: E402
 from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
 from serve import hy4_kind  # noqa: E402
@@ -807,6 +810,7 @@ class ConvCacheLog:
 
     def reset(self):
         self.after_write = False                        # the line before was a conversation file write: the RAM-park line that follows is the same park
+        self.tiers = TierCounters()                     # per-tier counters (serve/metrics_agg.py)
         self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
                       "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None,
                       "disk_on": False, "disk_files": 0, "disk_mib": 0.0, "disk_cap_mib": 0.0, "disk_writes": 0, "disk_reads": 0}
@@ -823,6 +827,7 @@ class ConvCacheLog:
                 st["_log_budget_mib"] = self._log_budget_mib
             if self._log_slots is not None:
                 st["_log_slots"] = self._log_slots
+            st["tiers"] = self.tiers.snapshot()         # per slot / RAM / NVMe tier counters
             return st
 
     def _refused(self, reason: str) -> None:
@@ -918,6 +923,8 @@ class ConvCacheLog:
         self.pos += end
         now = time.time()
         for line in data[:end].decode("utf-8", "replace").splitlines():
+            line = strip_log_timestamp(line)            # (STRATA_ENGINE_LOG_TIMESTAMPS puts one in front)
+            self.tiers.feed(line, now)
             if "[ink-serve]" in line:
                 self._ink_line(line, now)
                 continue
@@ -1111,9 +1118,14 @@ class StrataEngine:
         oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
         spawned_at = time.monotonic()
         try:
+            # STRATA_ENGINE_LOG_TIMESTAMPS=1: the engine's stderr goes through a pipe and a thread that puts a time in front of each line
+            stamp = bool(log) and metrics_agg.timestamps_wanted(env if env is not None else os.environ)
             self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
-                              bufsize=1, env=env, **pin)    # (#5044: a byte that is not UTF-8 killed the reader thread)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE if stamp else self.log, text=True, encoding="utf-8",
+                              errors="replace", bufsize=1, env=env, **pin)    # (#5044: a byte that is not UTF-8 killed the reader thread)
+            if stamp:
+                threading.Thread(target=metrics_agg.pump_stderr, args=(self.proc.stderr, self.log), daemon=True,
+                                 name="engine-log-stamp").start()
         except OSError:                                  # nothing started: the narrator stops, the log handle goes back
             loading.set()
             if log:
@@ -1325,6 +1337,7 @@ class StrataEngine:
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
         self.wlock = threading.Lock()                   # stdin writes from several request threads
+        self.ccq = CcqMailbox()                         # read-only cache lookups (CCQ) in flight
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
 
@@ -1395,6 +1408,9 @@ class StrataEngine:
             if line.startswith(("INFO expert_slots=", "INFO pcie_frac=")):
                 if self.proc is proc:
                     self._update_info(line)
+                continue
+            if line.startswith("CCQ "):         # a read-only cache lookup answered (serve/server_parts/cache_lookup.py)
+                self.ccq.deliver(line)
                 continue
             if line.startswith("BSTAT"):
                 sample = parse_batch_window_sample(line)
@@ -2985,6 +3001,8 @@ class StrataEngine:
                 adm_tok = len(out) > adm_from
                 live.update(state="decoding" if adm_tok else "reading", first_token=(first_at or time.time()) if adm_tok else None,
                             generated=len(out))
+                if adm_tok:
+                    metrics_agg.note_tokens(live, len(out))
                 gen0 = len(out) - 1 if adm_tok else len(out)   # the admission's own token: the slot feeds it first
                 going_solo = False
                 while True:
@@ -3008,6 +3026,7 @@ class StrataEngine:
                         live["generated"] = len(out)
                         if live["first_token"] is None:
                             live.update(state="decoding", first_token=first_at or time.time())
+                        metrics_agg.note_tokens(live, len(out))
                         if cancel.is_set():
                             if not stop_sent:
                                 self._send_for(born, f"BSTOP {slot}")
@@ -3025,6 +3044,8 @@ class StrataEngine:
                         admission_pending = False
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
                         self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                        if self.slot_held[slot]:
+                            self.slot_parks = getattr(self, "slot_parks", 0) + 1   # the conversation stays in its slot (metrics: slot tier)
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
@@ -3283,10 +3304,14 @@ class StrataEngine:
                 view.append({"slot": b, "state": "idle", "held_tokens": len(self.slot_held[b])})
                 continue
             ft = r.get("first_token")
+            # tok_s = the rate over the last WINDOW_S seconds (a stalled slot shows its stall); tok_s_mean = since its first token
+            wr = metrics_agg.window_rate(r, now) if ft else None
             view.append({"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
                          "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
                          "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
-                         "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
+                         "tok_s": round(wr, 1) if wr is not None else None,
+                         "tok_s_window_s": metrics_agg.WINDOW_S if ft else None,
+                         "tok_s_mean": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
 
     def generate_dsv41_multi(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -5640,6 +5665,14 @@ class Service:
         self.scrape_bucket = (0, 0.0, 0, 0.0)
         from serve.prometheus import Latencies
         self.latencies = Latencies()                     # GET /metrics in Prometheus text: the latency histograms
+        # all-slot aggregates (serve/metrics_agg.py): a fixed-window rate of the token counters, and the WALL-CLOCK busy time
+        # (the union of the requests' intervals; totals.prompt_ms / decode_ms are SUMS over requests and overlap across slots)
+        self.decode_rate = metrics_agg.RateWindow()
+        self.read_rate = metrics_agg.RateWindow()
+        self.busy = {k: metrics_agg.IntervalUnion() for k in ("request", "prompt", "decode")}
+        self.cold_min_tokens, self.cold_max_reused = metrics_agg.cold_thresholds()
+        self.cold = {"requests": 0, "big_requests": 0, "cold_misses": 0, "cold_prompt_tokens": 0, "cold_read_tokens": 0,
+                     "reused_requests": 0}
         self.last_request_at = None                      # when a request last started or finished
         self.started_at = time.time()
         self.instance_id = uuid.uuid4().hex
@@ -6733,8 +6766,8 @@ class Service:
             # only the XTX).  None before the engine starts, or off Windows: the reader keeps the registry's list.
             spawn = getattr(self.engine, "spawn", None) if getattr(self, "engine", None) is not None else None
             hip_names = hip_device_names(spawn[0] if spawn else None) if amd and os.name == "nt" else None
-            self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
-                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean()},
+            self.telemetry = Telemetry(extra=lambda: (self._agg_tick(), {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
+                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean()})[1],
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=amd,
@@ -6849,6 +6882,72 @@ class Service:
                         "max_tokens": lead.get("max_tokens") if lead else None})
         return out
 
+    def _note_finished(self, started, first_token, end, prompt_tokens, reused) -> None:
+        """A finished request: its wall-clock intervals (busy time) and whether its big prompt was read from scratch."""
+        self.busy["request"].add(started, end)
+        self.busy["prompt"].add(started, first_token or end)
+        if first_token:
+            self.busy["decode"].add(first_token, end)
+        c = self.cold
+        c["requests"] += 1
+        c["reused_requests"] += 1 if reused > 0 else 0
+        if prompt_tokens >= self.cold_min_tokens:
+            c["big_requests"] += 1
+            if metrics_agg.cold_miss(prompt_tokens, reused, self.cold_min_tokens, self.cold_max_reused):
+                c["cold_misses"] += 1
+                c["cold_prompt_tokens"] += prompt_tokens
+                c["cold_read_tokens"] += max(0, prompt_tokens - reused)
+
+    def _slots_for_metrics(self, state: str, s: dict) -> list:
+        """The slots as /metrics shows them: the batch engine's, else the one request of the solo path as a single slot."""
+        slots = self.engine.slots_view() if getattr(self.engine, "batch", 0) and hasattr(self.engine, "slots_view") else []
+        if slots or not s.get("busy"):
+            return slots
+        now = time.time()
+        ft = s.get("first_token")
+        return [{"slot": 0, "state": "decoding" if ft else "reading", "prompt_tokens": s.get("prompt_tokens") or 0,
+                 "prompt_read": None, "generated": s.get("generated") or 0,
+                 "elapsed_s": round(now - s["started"], 1) if s.get("started") else None,
+                 "tok_s": round(self._tok_s(), 1) if ft else None}]
+
+    def _agg_tick(self) -> None:
+        """About once a second (the telemetry tick) and at every scrape: the token counters the fixed-window rates read."""
+        now = time.time()
+        with self.status_lock:
+            t = self.totals
+            done_out, done_read = t["output_tokens"], t["prompt_tokens"] - t["reused"]
+            many = [dict(st) for st, _ in self.live_reqs.values()] or ([dict(self.status)] if self.status.get("busy") else [])
+        slots = self.engine.slots_view() if getattr(self.engine, "batch", 0) and hasattr(self.engine, "slots_view") else []
+        if slots:
+            live_out = sum(x.get("generated") or 0 for x in slots if x["state"] != "idle")
+            live_read = sum(x.get("prompt_read") or 0 for x in slots if x["state"] == "reading")
+        else:
+            live_out = sum(x.get("generated") or 0 for x in many)
+            live_read = 0
+        self.decode_rate.sample(done_out + live_out, now)
+        self.read_rate.sample(done_read + live_read, now)
+
+    def busy_view(self) -> dict:
+        """Wall-clock busy seconds (union of intervals; open ones counted up to now) next to the summed per-request seconds."""
+        now = time.time()
+        with self.status_lock:
+            t = dict(self.totals)
+            many = [dict(st) for st, _ in self.live_reqs.values()] or ([dict(self.status)] if self.status.get("busy") else [])
+        openi = {"request": [], "prompt": [], "decode": []}
+        for r in many:
+            if not r.get("started"):
+                continue
+            ft = r.get("first_token")
+            openi["request"].append((r["started"], None))
+            openi["prompt"].append((r["started"], ft if ft else None))
+            if ft:
+                openi["decode"].append((ft, None))
+        out = {f"{k}_busy_s": round(self.busy[k].total(now, openi[k]), 3) for k in self.busy}
+        out["prompt_summed_s"] = round(t["prompt_ms"] / 1000, 3)
+        out["decode_summed_s"] = round(t["decode_ms"] / 1000, 3)
+        out["uptime_s"] = round(now - self.started_at, 1)
+        return out
+
     def metrics(self, all_requests=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
@@ -6879,6 +6978,7 @@ class Service:
                 "elapsed_s": round(now - s["started"], 1) if s.get("busy") and s.get("started") else None,
                 "tok_s": round(self._tok_s(), 1) if state == "generating" or writing else None,
                 "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
+                # (the engine's mean over the NEWEST request's prompt; replaced below by None when no slot is reading)
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
                 # #4636: prompt tokens the prefix cache already held for the running request (RESUME): the Context gauge's Cached share
                 "reused": int(getattr(self.engine, "reused", 0) or 0) if s.get("busy") else None,
@@ -6901,6 +7001,34 @@ class Service:
                 live["state"] = "generating"
         if replicas:                                    # opt-in replicas: each one's state and requests routed to it
             live["replicas"] = self._replica_live(self.engine.replica_view(), many)
+        # What ALL the slots do (the fields above describe the newest request: `newest_request` says so).  `state`, `tok_s`
+        # and `prefill_tok_s_mean` become the aggregate: decoding while any slot decodes, the summed recent decode rate,
+        # a prompt-reading rate only while a slot reads.
+        newest = {k: live.get(k) for k in ("state", "phase", "prompt_tokens", "prompt_read", "prompt_total", "generated", "max_tokens",
+                                           "elapsed_s", "tok_s", "tok_s_mean", "prefill_tok_s_mean", "reused")}
+        agg_slots = live.get("slots") if par else self._slots_for_metrics(state, s)
+        agg = metrics_agg.aggregate(agg_slots, self.reported_ctx(), now)
+        self._agg_tick()
+        win, life_busy = self.decode_rate.rate(now), self.busy_view()
+        decode_busy = life_busy["decode_busy_s"]
+        with self.status_lock:
+            done_out = totals["output_tokens"]
+        agg["decode_tok_s_window"] = round(win, 1) if win is not None else None
+        agg["decode_tok_s_window_s"] = metrics_agg.WINDOW_S
+        agg["decode_tok_s_lifetime"] = round(done_out / decode_busy, 1) if decode_busy > 0 else None   # tokens / wall-clock decode-busy seconds
+        rw = self.read_rate.rate(now)
+        agg["prompt_read_tok_s_window"] = round(rw, 1) if (rw is not None and agg["slots"]["reading"]) else (0.0 if rw is not None else None)
+        agg["state"] = metrics_agg.aggregate_state(agg["slots"], self.loaded())
+        live["newest_request"] = newest
+        if self.loaded() and agg_slots:
+            live["state"] = {"decoding": "generating", "reading": "reading"}.get(agg["state"], "idle" if not live.get("running") else live["state"])
+            if agg["slots"]["decoding"]:
+                live["tok_s"] = agg["decode_tok_s_window"] if agg["decode_tok_s_window"] is not None else agg["decode_tok_s_slots"]
+                live["tok_s_window_s"] = metrics_agg.WINDOW_S
+                live["tok_s_mean"] = agg["decode_tok_s_lifetime"]
+            if not agg["slots"]["reading"]:
+                live["prefill_tok_s_mean"] = None
+        live["agg"] = agg
         if hasattr(self.engine, "split_view"):          # opt-in split serving: the hand-overs so far (serve/split.py)
             live["split_serve"] = self.engine.split_view()
         engine = {"model": self.model, "max_context": self.reported_ctx(), "images": self.has_vision(),
@@ -6918,6 +7046,11 @@ class Service:
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
+                "cache_tiers": metrics_agg.merge_cache_view(
+                    parked.get("tiers") or TierCounters().snapshot(), agg_slots or [], self.reported_ctx(), totals,
+                    {**self.cold, "min_tokens": self.cold_min_tokens, "max_reused_pct": round(self.cold_max_reused * 100, 1)},
+                    getattr(self.engine, "slot_parks", 0)),
+                "busy": life_busy,
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
@@ -7087,6 +7220,38 @@ class Service:
             raise ValueError(f"continue_final_message: this model's chat template does not write the {mode} of the last "
                              "message, so it cannot be continued")
         return rendered[:rendered.index(self.CONTINUE_MARK)]
+
+    CACHE_LOOKUP_TIMEOUT_S = float(os.environ.get("STRATA_CACHE_LOOKUP_TIMEOUT_S", "1.5"))
+
+    @property
+    def cache_hints(self):
+        if getattr(self, "_cache_hints", None) is None:
+            self._cache_hints = HintBox()
+        return self._cache_hints
+
+    def cache_lookup(self, req: dict) -> dict:
+        """POST /v1/cache/lookup: which cache tier holds the longest prefix of this request's prompt (engine `CCQ`, read-only).
+        `prompt_ids` or an OpenAI chat body (`messages`, `tools`).  {"available": false, "reason": ...} when the engine cannot answer now."""
+        t0 = time.monotonic()
+        ids = req.get("prompt_ids")
+        if ids is None:
+            req = self.with_shared(dict(req), "openai")
+            messages, tools, kw = openai_to_messages(req)
+            require_messages(messages)
+            ids = self.encode_prompt(messages, tools, kw, store=False)
+        if not isinstance(ids, list) or not all(isinstance(i, int) for i in ids):
+            raise ValueError("prompt_ids must be a list of token ids")
+        eng = self.engine
+        ccq = getattr(eng, "ccq", None)
+        if ccq is None or not hasattr(eng, "_send") or not batch_slots_on(eng):
+            return {"available": False, "reason": "this engine has no cache lookup", "prompt_tokens": len(ids)}
+        raw = ccq.ask(eng._send, ids, self.CACHE_LOOKUP_TIMEOUT_S)
+        if raw is None:
+            return {"available": False, "reason": "engine busy (answers between windows); try again", "prompt_tokens": len(ids),
+                    "answer_ms": round((time.monotonic() - t0) * 1000.0, 1)}
+        out = describe_lookup(raw)
+        out["answer_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+        return out
 
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
@@ -8635,6 +8800,7 @@ class Service:
                                 t["drafts_offered"] += last.get("drafts_offered") or 0
                                 t["drafts_accepted"] += last.get("drafts_accepted") or 0
                                 ft0 = st.get("first_token")             # this request's own (#465: one per request)
+                                self._note_finished(started, ft0, time.time(), seen, last.get("reused") or 0)
                                 self.latencies.observe(ft0 - started if ft0 else None, n,
                                                        (last.get("decode_ms") or 0.0) / 1000, time.time() - started)
                                 fresh = getattr(self.engine, "last", None)
@@ -9643,6 +9809,10 @@ def make_handler(svc: Service):
                     # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
                     self._json(200, svc.metrics(all_requests="requests=all" in self.path))
                 return
+            if path == "/v1/cache/hint":
+                if self._authorized():
+                    self._json(200, svc.cache_hints.current())
+                return
             if path == "/v1/telemetry":
                 if self._authorized_telemetry():
                     from strata_cli.client import normalize_legacy
@@ -10012,6 +10182,20 @@ def make_handler(svc: Service):
                     self._json(503, {"error": {"type": "server_error", "message": died_note(e)}})
                 except EngineStuck as e:                     # is a 503 with the reason, as on the request routes,
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})   # not a dropped connection
+                return
+            if path in ("/v1/cache/lookup", "/v1/cache/hint"):     # the gateway's scheduler (serve/server_parts/cache_lookup.py)
+                if not self._authorized():
+                    return
+                try:
+                    req = json.loads(self._body() or b"{}")
+                    if not isinstance(req, dict):
+                        raise ValueError("send a JSON object")
+                    if path == "/v1/cache/hint":
+                        self._json(200, svc.cache_hints.put(req))
+                    else:
+                        self._json(200, svc.cache_lookup(req))
+                except ValueError as e:
+                    self._json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
                 return
             reserved = False
             try:

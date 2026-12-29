@@ -238,7 +238,8 @@ def start_log_text(log: str | None, offset: int, limit: int = 1 << 20) -> str:
     try:
         with open(log, "rb") as f:
             f.seek(max(0, offset))
-            return f.read(limit).decode("utf-8", "replace")
+            from serve import metrics_agg
+            return metrics_agg.LOG_TS_ML.sub("", f.read(limit).decode("utf-8", "replace"))   # (a timestamp in front of each line, if asked for)
     except (OSError, ValueError):
         return ""
 
@@ -487,8 +488,9 @@ def read_engine_stage_log(path: str | None, start: int, limit: int = 2 << 20) ->
         return []
     if len(data) > limit:
         return []
+    from serve import metrics_agg
     for line in reversed(data.decode("utf-8", errors="replace").splitlines()):
-        stages = parse_engine_stage_line(line)
+        stages = parse_engine_stage_line(metrics_agg.strip_log_timestamp(line))
         if stages is not None:
             return stages
     return []

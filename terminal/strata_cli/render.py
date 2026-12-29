@@ -140,6 +140,62 @@ def _line(text: str, width: int) -> str:
     return safe(text, width)
 
 
+def gateway_text(snapshot: dict) -> str:
+    """The gateway's queue next to Pre-admit: `Gateway queue 6 (in flight 14, engine 8/8)`; empty without a gateway URL."""
+    gw = snapshot.get("gateway")
+    if not isinstance(gw, dict):
+        return ""
+    if gw.get("error"):
+        return f"  Gateway {safe(gw.get('error'), 40)}"
+    hold = "  HELD" if gw.get("held") else ""
+    return (f"  Gateway queue {number(gw.get('queued'))} (in flight {number(gw.get('inflight'))}, "
+            f"engine {number(gw.get('engine_inflight'))}/{number(gw.get('max_inflight'))}){hold}")
+
+
+def slot_text(work: dict) -> str:
+    """Slots per state, not just occupied: `Slots decoding 7  reading 1  parked 0  idle 0   KV held 767,000/2,097,152`."""
+    if work.get("decoding_slots") is None and work.get("reading_slots") is None:
+        return ""
+    held, cap = work.get("kv_tokens_held"), work.get("kv_tokens_capacity")
+    kv = f"   KV held {number(held)}/{number(cap)} tok" if held is not None and cap else ""
+    return (f"Slots decoding {number(work.get('decoding_slots'))}  reading {number(work.get('reading_slots'))}  "
+            f"parked {number(work.get('parked_slots'))}  idle {number(work.get('idle_slots'))}{kv}")
+
+
+def cache_lines(snapshot: dict, width: int, short: bool = False) -> list[str]:
+    """The conversation cache per tier: hits, drops, cold misses and what each tier holds.  [] when the server does not report it."""
+    c = snapshot.get("cache") or {}
+    if not any(isinstance(v, (int, float)) for d in (c.get("restores"), c.get("parks")) for v in (d or {}).values()):
+        return []
+    r, p, res = c.get("restores") or {}, c.get("parks") or {}, c.get("resident") or {}
+    ev, dr = c.get("evicted") or {}, c.get("dropped") or {}
+    lines = ["Conversation cache (tier: hits / parks / held)"]
+    for t, name in (("slot", "slots"), ("ram", "RAM"), ("nvme", "NVMe")):
+        held = res.get(t) or {}
+        mem = held.get("bytes")
+        cap = held.get("capacity_bytes")
+        size = (f" {mem / 2**30:,.1f}/{cap / 2**30:,.0f} GiB" if isinstance(mem, (int, float)) and isinstance(cap, (int, float)) and cap
+                else f" {mem / 2**30:,.1f} GiB" if isinstance(mem, (int, float)) else "")
+        lost = sum(v for k, v in (dr.get(t) or {}).items()
+                   if isinstance(v, (int, float)) and k in ("cap", "entries", "ttl", "unreadable", "read_failed", "write_failed",
+                                                              "not_parked_before_overwrite", "allocation_failed", "not_worth_spilling"))
+        spilled, dropped = (ev.get(t) or {}).get("spilled"), (ev.get(t) or {}).get("dropped")
+        if short:
+            lines.append(_line(f"{name:<5} hits {number(r.get(t))} held {number(held.get('entries'))}{size} lost {number(lost)}", width))
+            continue
+        lines.append(_line(f"  {name:<6} hits {number(r.get(t))}  parks {number(p.get(t))}  held {number(held.get('entries'))}{size}"
+                           f"  out: spilled {number(spilled)} dropped {number(dropped)} lost {number(lost)}", width))
+    cold = c.get("cold") or {}
+    if cold:
+        if short:
+            lines.append(_line(f"cold misses {number(cold.get('cold_misses'))}/{number(cold.get('big_requests'))} big", width))
+            return lines
+        lines.append(_line(f"  cold misses {number(cold.get('cold_misses'))} of {number(cold.get('big_requests'))} big requests "
+                           f"(>= {number(cold.get('min_tokens'))} tok, < {number(cold.get('max_reused_pct'))} % reused), "
+                           f"read {number(cold.get('cold_read_tokens'))} tok", width))
+    return lines
+
+
 def _queue_wait(row: dict, sampled_at: Any) -> float | None:
     queued = row.get("queued_at")
     if not isinstance(queued, (int, float)) or isinstance(queued, bool) or not math.isfinite(queued):
@@ -532,7 +588,7 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
     if width < 70 or height < 20:
         lines += [_line(f"Model {safe(model.get('id'), width-17)} {model_state}", width),
                   f"In flight {number(work.get('active'))}  Slots {number(work.get('occupied_slots'))}/{number(work.get('slots_effective'))}",
-                  f"Engine waiting {number(work.get('waiting'))}  Pre-admit {number(work.get('queued'))}"]
+                  f"Engine waiting {number(work.get('waiting'))}  Pre-admit {number(work.get('queued'))}{gateway_text(snapshot)}"]
         if not tiny:
             lines.append(f"Answer {number(rates.get('answer_tok_s'), ' tok/s', 1)}  GPUs {len(devices) or '--'}")
         if view == "requests":
@@ -616,15 +672,21 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
             lines = lines[:height - 1] + ["More: strata status --json"]
         return "\n".join(_line(x, width) for x in lines[:height])
     lines += [f"Model {safe(model.get('id'), max(10, width-30))}  {model_state}",
-              f"In flight {number(work.get('active'))}   Slots occupied {number(work.get('occupied_slots'))}/{number(work.get('slots_effective'))}   Engine waiting {number(work.get('waiting'))}   Pre-admit {number(work.get('queued'))}"]
+              f"In flight {number(work.get('active'))}   Slots occupied {number(work.get('occupied_slots'))}/{number(work.get('slots_effective'))}   Engine waiting {number(work.get('waiting'))}   Pre-admit {number(work.get('queued'))}{gateway_text(snapshot)}"]
+    if slot_text(work):
+        lines.append(slot_text(work))
     if view == "serving" and width >= 100 and height >= 24 and serving_pane == "devices" and not detail:
         return _wide_serving(lines, snapshot, width, height, filter_text, selected, connect)
     if view == "overview":
-        lines += [f"Answer speed  {number(rates.get('answer_tok_s'), ' tok/s', 1)} [engine, {number(rates.get('answer_window_s'), ' s', 1)} window]",
-                  f"Prompt reading {number(rates.get('prefill_tok_s'), ' tok/s', 1)} [reported mean]",
+        lines += [f"Answer speed  {number(rates.get('answer_tok_s'), ' tok/s', 1)} [all slots, {number(rates.get('answer_window_s'), ' s', 1)} window]"
+                  + (f"   mean {number(rates.get('answer_tok_s_lifetime'), ' tok/s', 1)} [lifetime, wall-clock decode time]"
+                     if rates.get('answer_tok_s_lifetime') is not None else ""),
+                  f"Prompt reading {number(rates.get('prompt_read_tok_s') if rates.get('prompt_read_tok_s') is not None else rates.get('prefill_tok_s'), ' tok/s', 1)}"
+                  + (" [all slots, 10 s window]" if rates.get('prompt_read_tok_s') is not None else " [newest request, engine mean]"),
                   f"First engine token {number(recent[0].get('first_engine_token_s') if recent else None, ' s', 3)} [last completed, since queue entry]",
-                  f"Completed     {number(totals.get('requests'))} [server lifetime]",
-                  "", "Hardware"]
+                  f"Completed     {number(totals.get('requests'))} [server lifetime]"]
+        lines += cache_lines(snapshot, width)
+        lines += ["", "Hardware"]
         lines += [_device(d, width) for d in devices[:4]] or ["Per-device readings unavailable"]
         lines += ["", "Recent requests (finished; identities unavailable in legacy telemetry)"]
         for i, r in enumerate(recent[:max(1, height-len(lines)-3)]):

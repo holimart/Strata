@@ -25,9 +25,17 @@ def _connection(p: argparse.ArgumentParser) -> None:
     p.add_argument("--timeout", type=float, help="bounded request timeout in seconds (default 3)")
 
 
+def _gateway(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--gateway", metavar="URL", default=None,
+                   help="the gateway in front of the server (default: STRATA_GATEWAY_URL): its queue is shown next to Pre-admit")
+    p.add_argument("--gateway-credential-env", metavar="NAME", default="STRATA_GATEWAY_KEY",
+                   help="environment variable with the gateway's bearer key (default STRATA_GATEWAY_KEY)")
+
+
 def add_status(sp: argparse._SubParsersAction) -> None:
     status = sp.add_parser("status", help="one read-only telemetry snapshot")
     _connection(status)
+    _gateway(status)
     status.add_argument("--output", choices=("human", "json"), default="human")
     status.add_argument("--json", action="store_true", help="alias for --output json")
     status.add_argument("--quiet", action="store_true", help="suppress human informational output")
@@ -49,6 +57,7 @@ def running_launch() -> dict | None:
 def add_monitor(sp: argparse._SubParsersAction) -> None:
     monitor = sp.add_parser("monitor", help="read-only terminal monitor: seven views (Overview ... Logs, Connect), the same as the one strata launch opens")
     _connection(monitor)
+    _gateway(monitor)
     monitor.add_argument("--once", action="store_true", help="print one snapshot without starting the TUI")
     monitor.add_argument("--output", choices=("human", "json"), default="human")
     monitor.add_argument("--json", action="store_true", help="alias for --output json with --once")
@@ -195,8 +204,10 @@ def run(a: argparse.Namespace) -> int:
         found = running_launch() if a.command in ("monitor", "status", "logs") and not (a.url or a.connection) else None
         resolved = connections.resolve(url=found["url"] if found else a.url, connection=a.connection,
                                        credential_env=a.credential_env, timeout=a.timeout)
+        gateway = (getattr(a, "gateway", None) or os.environ.get("STRATA_GATEWAY_URL") or None) if a.command in ("monitor", "status") else None
         endpoint = Endpoint(resolved["url"], os.environ.get(resolved["credential_env"]) or (found or {}).get("key"),
-                            resolved["timeout_s"], resolved["prefix"])
+                            resolved["timeout_s"], resolved["prefix"], gateway,
+                            os.environ.get(getattr(a, "gateway_credential_env", None) or "STRATA_GATEWAY_KEY") if gateway else None)
         if a.command == "logs":
             from strata_cli.logs import run as run_logs
             return run_logs(endpoint, follow=a.follow, output=a.output, interval=a.interval, quiet=quiet)

@@ -100,6 +100,8 @@ class Endpoint:
     credential: str | None = None
     timeout: float = 3.0
     prefix: str = ""
+    gateway: str | None = None               # the gateway in front of the server (its /router): its queue is shown next to Pre-admit
+    gateway_credential: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "root", server_url(self.root))
@@ -146,6 +148,13 @@ class Endpoint:
         return data
 
     def snapshot(self) -> dict[str, Any]:
+        """The server's snapshot; with a gateway URL also the gateway's queue (`gateway`: numbers, or {"error": ...})."""
+        snap = self._server_snapshot()
+        if self.gateway:
+            snap["gateway"] = fetch_gateway(self.gateway, self.gateway_credential, self.timeout)
+        return snap
+
+    def _server_snapshot(self) -> dict[str, Any]:
         """Prefer the versioned endpoint; adapt the existing server if unavailable."""
         try:
             snapshot = self.get("/v1/telemetry")
@@ -164,6 +173,50 @@ class Endpoint:
             return sanitize_telemetry(normalize_status_only(self.get("/v1/status")))
         status = self.get("/v1/status")
         return sanitize_telemetry(normalize_legacy(metrics, status))
+
+
+def fetch_gateway(url: str, credential: str | None, timeout: float = 3.0) -> dict[str, Any]:
+    """The gateway's queue from its GET /router (read only, bounded): in flight (queued ones included), queued, the local limit,
+    waits, hold.  A failure is {"error": "..."} so that the monitor can say the gateway is unreachable instead of showing zeros."""
+    try:
+        root = server_url(url)
+        headers = {"Accept": "application/json", "User-Agent": "Strata-Terminal/0.1"}
+        if credential:
+            headers["Authorization"] = "Bearer " + credential
+        req = urllib.request.Request(root + "/router", headers=headers)
+        direct = [urllib.request.ProxyHandler({})] if this_computer(urllib.parse.urlsplit(root).hostname or "") else []
+        with urllib.request.build_opener(_NoRedirect, *direct).open(req, timeout=min(max(timeout, 0.5), 10.0)) as response:
+            body = response.read(MAX_BODY + 1)
+        data = json.loads(body[:MAX_BODY])
+    except (ValueError, urllib.error.URLError, TimeoutError, socket.timeout, OSError, RecursionError) as e:
+        return {"error": f"gateway unreachable ({type(e).__name__})"}
+    local, hold = _object(_object(data).get("local")), _object(_object(data).get("hold"))
+    inflight, queued = _number(local.get("inflight")), _number(local.get("queued"))
+    return {"inflight": inflight, "queued": queued,
+            "engine_inflight": (max(0, inflight - queued) if inflight is not None and queued is not None else None),
+            "max_inflight": _number(local.get("max_inflight")), "queue_timeouts": _number(local.get("queue_timeouts")),
+            "admitted": _number(local.get("admitted")), "waited": _number(local.get("waited")),
+            "wait_max_s": _number(local.get("wait_max_s")), "wait_mean_s": _number(local.get("wait_mean_s")),
+            "held": hold.get("active") if isinstance(hold.get("active"), bool) else None}
+
+
+def _cache_view(raw: Any) -> dict:
+    """The conversation cache per tier as numbers only (the server's `cache`): bounded, no free text."""
+    c = _object(raw)
+    tiers = ("slot", "ram", "nvme")
+
+    def per_tier(key):
+        d = _object(c.get(key))
+        return {t: _number(d.get(t)) for t in tiers}
+
+    def nested(key):
+        d = _object(c.get(key))
+        return {t: {str(k)[:24]: _number(v) for k, v in list(_object(d.get(t)).items())[:12]} for t in tiers}
+
+    return {"parks": per_tier("parks"), "restores": per_tier("restores"), "bytes_written": per_tier("bytes_written"),
+            "bytes_read": per_tier("bytes_read"), "restore_seconds_sum": per_tier("restore_seconds_sum"),
+            "evicted": nested("evicted"), "dropped": nested("dropped"), "resident": nested("resident"),
+            "cold": {str(k)[:24]: _number(v) for k, v in list(_object(c.get("cold")).items())[:12]}}
 
 
 def _number(value: Any) -> int | float | None:
@@ -447,7 +500,9 @@ def sanitize_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
                                                        "requests_omitted", "max_queue", "admission_limit",
                                                        "admission_reserved", "admission_rejected", "oldest_queue_s",
                                                        "queue_timeout_s", "queue_timeouts",
-                                                       "client_disconnect_cancels")},
+                                                       "client_disconnect_cancels",
+                                                       "decoding_slots", "reading_slots", "parked_slots", "idle_slots",
+                                                       "kv_tokens_held", "kv_tokens_capacity")},
                  **(batch or {"effective_rows_window": None, "batch_active_rows_window": None,
                               "batch_sample_windows": None, "batch_sample_rows": None,
                               "batch_sample_active_rows": None, "batch_sample_span_s": None,
@@ -460,7 +515,9 @@ def sanitize_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
                  "slots": safe_slots,
                  "requests": safe_requests},
         "rates": {k: _number(rates.get(k)) for k in ("answer_tok_s", "answer_window_s", "prefill_tok_s",
-                                                       "output_tokens_server_counter")},
+                                                       "output_tokens_server_counter", "answer_tok_s_lifetime",
+                                                       "prompt_read_tok_s")},
+        "cache": _cache_view(raw.get("cache")),
         "topology": {"mode": _short(topology.get("mode")), "configured_split": _short(topology.get("configured_split")),
                      "selected_devices": _selected_devices(topology.get("selected_devices")),
                      "replica_devices": replica_devices, "replica_stages": replica_stages,
@@ -487,6 +544,22 @@ def sanitize_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
                         row.get("stage_in_flight") for row in replica_stage_samples) else None),
                     "placement": "reported" if placement_resolved else "partial" if stages else "unavailable"},
     }
+
+
+def _slot_counts(agg: Any) -> dict:
+    a = _object(agg)
+    n = _object(a.get("slots"))
+    return {"decoding_slots": _number(n.get("decoding")), "reading_slots": _number(n.get("reading")),
+            "parked_slots": _number(n.get("parked")), "idle_slots": _number(n.get("idle")),
+            "kv_tokens_held": _number(a.get("kv_tokens_held")), "kv_tokens_capacity": _number(a.get("kv_tokens_capacity"))}
+
+
+def _legacy_cache(tiers: Any) -> dict:
+    """The server's `cache_tiers` as the snapshot's `cache`: the histograms reduced to their sums, the rest as it is."""
+    t = dict(_object(tiers))
+    rs = _object(t.get("restore_seconds"))
+    t["restore_seconds_sum"] = {k: (v[1] if isinstance(v, (list, tuple)) and len(v) == 3 else None) for k, v in rs.items()}
+    return t
 
 
 def normalize_status_only(status: dict[str, Any]) -> dict[str, Any]:
@@ -562,6 +635,7 @@ def normalize_legacy(metrics: dict[str, Any], status: dict[str, Any]) -> dict[st
                                         if reported_slots is not None else None),
                      "queued": _number(live.get("queued")), "waiting": _number(live.get("waiting")),
                      "outside_slots": _number(live.get("outside_slots")), "slots": safe_slots,
+                     **_slot_counts(live.get("agg")),
                      "groups": _number(engine.get("batch_groups")), "effective_rows_window": None,
                      "batch_active_rows_window": None, "batch_sample_windows": None,
                      "batch_sample_rows": None, "batch_sample_active_rows": None,
@@ -574,7 +648,10 @@ def normalize_legacy(metrics: dict[str, Any], status: dict[str, Any]) -> dict[st
                      "client_disconnect_cancels": None},
             "rates": {"answer_tok_s": _number(live.get("tok_s")),
                       "answer_window_s": _number(live.get("tok_s_window_s")),
-                      "prefill_tok_s": _number(live.get("prefill_tok_s_mean"))},
+                      "prefill_tok_s": _number(live.get("prefill_tok_s_mean")),
+                      "answer_tok_s_lifetime": _number(_object(live.get("agg")).get("decode_tok_s_lifetime")),
+                      "prompt_read_tok_s": _number(_object(live.get("agg")).get("prompt_read_tok_s_window"))},
+            "cache": _legacy_cache(metrics.get("cache_tiers")),
             "topology": {"mode": None, "stages": []}, "devices": safe_devices,
             "ram": {"used": _number(hardware.get("ram_used")), "total": _number(hardware.get("ram_total"))},
             "recent": recent, "totals": {k: _number(v) for k, v in
